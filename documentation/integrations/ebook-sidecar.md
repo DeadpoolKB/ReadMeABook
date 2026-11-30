@@ -1,9 +1,9 @@
 # E-book Support
 
-**Status:** ✅ Implemented | First-class ebook requests with multi-source support (Anna's Archive + Indexer Search)
+**Status:** ✅ Implemented | First-class ebook requests with multi-source support (Anna's Archive, Welib, Z-Library, LibGen, OceanofPDF + Indexer Search)
 
 ## Overview
-Ebooks are first-class citizens in RMAB, with their own request type, tracking, and UI representation. When an audiobook request completes, an ebook request is automatically created (if a source is enabled). Supports multiple sources: Anna's Archive (direct HTTP) and Indexer Search (via Prowlarr with ebook categories).
+Ebooks are first-class citizens in RMAB, with their own request type, tracking, and UI representation. When an audiobook is requested, an ebook request is automatically created (if a source is enabled and auto-grab is on), so the ebook is searched and downloaded alongside the audiobook instead of after it. Sources are tried in priority order: Anna's Archive first, then Welib, Z-Library and LibGen as backups, with Indexer Search (Prowlarr) as the last resort.
 
 ## Key Details
 
@@ -18,30 +18,41 @@ Ebooks are first-class citizens in RMAB, with their own request type, tracking, 
 1. **Anna's Archive** (if enabled) - Direct HTTP downloads
    - Searched first via ASIN, then title + author
    - Uses FlareSolverr if configured (Cloudflare bypass)
-2. **Indexer Search** (if enabled, and no Anna's Archive result)
+2. **Backup direct sources** (if enabled), tried one at a time in this order:
+   1. **Welib** (priority 10)
+   2. **Z-Library** (priority 20)
+   3. **LibGen** (priority 30)
+   4. **OceanofPDF** (priority 40)
+
+   Each source is only searched when every higher-priority source had no plausible match, so one slow mirror cannot consume the whole search. Results are scored against the wanted title (60), author (25) and format (15); a candidate scoring below 50 is rejected and the next source is tried (`src/lib/services/ebook-sources/match.ts`). Sources are searched sequentially, not in parallel.
+3. **Indexer Search** (if enabled, and no direct source matched)
    - Searches Prowlarr with ebook categories (default: 7020)
    - Query: `searchWithVariations(title, author)`, two queries per indexer group (`"title author"` then `"title"`, deduped), same as audiobooks. Automatic (`search_ebook`) and both interactive routes. Title override: `search_ebook` uses the request's custom search terms; the interactive routes use only `customTitle` from the body (not custom search terms). The author is always sent. See [prowlarr.md](../phase3/prowlarr.md#search-strategy)
    - Ranks using unified ranking algorithm with ebook-specific scoring
    - Downloads via qBittorrent (torrents) or SABnzbd (Usenet)
-3. **Both disabled** → Ebook downloads disabled entirely
+4. **All disabled** → Ebook downloads disabled entirely
+
+Mirrors: each direct source reads its own `ebook_*_mirrors` setting. When the field is empty, a built-in default mirror is used (`src/lib/services/ebook-sources/config.ts`), so enabling a source without typing a mirror still searches.
 
 ### Flow (Anna's Archive)
-1. Audiobook organization completes
-2. Ebook request created automatically (if source enabled and the book folder holds no ebook yet, see On-Disk Check)
+1. Audiobook requested (manual request, `request-with-torrent` pick, shelf sync, watched list)
+2. Ebook request created immediately (if auto-grab is on, a source is enabled, and the book folder holds no ebook yet, see On-Disk Check)
 3. `search_ebook` job searches Anna's Archive
 4. `start_direct_download` downloads via HTTP
 5. `organize_files` copies to audiobook folder
 6. Request marked as `downloaded` (terminal)
 7. "Available" notification sent
 
+The post-import auto-grab still runs after the audiobook is organized: it finds the existing ebook request and does nothing, so the two paths never create two requests for one book.
+
 **Request-based routes** (`POST /api/requests/[id]/interactive-search-ebook`, `.../select-ebook`): admin, or the request's owner (another user's request → 403; `select-ebook` takes only a user's own ebook request), interactive search access required; a deleted request → 404. Used by admin request rows and by My Requests ebook cards (Interactive Search on an own `pending`/`failed`/`awaiting_search` ebook request picks for that request, #281; other statuses search by ASIN). `select-ebook` restarts the ebook request (`failed`/`awaiting_search`/`pending`) instead of creating one; a non-admin who needs approval gets `awaiting_approval` with the pick stored (see [request-approval.md](../admin-features/request-approval.md#post-apirequestsidselect-ebook)). An ebook request with no parent audiobook request (book was already in the library) uses its own audiobook.
 
 **Interactive picks** (`POST /api/audiobooks/[asin]/select-ebook`, `requests/[id]/select-ebook`, admin approve): only the result's `md5` is used; download links are rebuilt server-side via `getSlowDownloadLinks(md5, ebook_sidecar_base_url, flaresolverr)` (`resolveAnnasArchiveLinks`, `src/lib/services/download-selection-guard.ts`). Indexer picks (`source: 'prowlarr'`) must be a magnet or Prowlarr download link. User route requires interactive search access.
 
 ### Flow (Indexer Search)
-1. Audiobook organization completes
+1. Audiobook requested (or organization completes, when auto-grab only ran post-import)
 2. Ebook request created automatically (if source enabled and the book folder holds no ebook yet)
-3. `search_ebook` job searches indexers (if Anna's Archive failed/disabled)
+3. `search_ebook` job searches the backup direct sources first, then indexers (if no source matched)
 4. `download_torrent` job adds to qBittorrent/SABnzbd (reuses audiobook processor)
 5. `monitor_download` tracks progress
 6. `organize_files` copies to audiobook folder
@@ -50,7 +61,7 @@ Ebooks are first-class citizens in RMAB, with their own request type, tracking, 
 
 ### Configuration
 
-**Admin Settings → E-book Sidecar tab** (3 sections)
+**Admin Settings → E-book Sidecar tab** (6 sections)
 
 #### Section 1: Anna's Archive
 | Key | Default | Description |
@@ -58,19 +69,32 @@ Ebooks are first-class citizens in RMAB, with their own request type, tracking, 
 | `ebook_annas_archive_enabled` | `false` | Enable Anna's Archive downloads |
 | `ebook_sidecar_base_url` | `https://annas-archive.gl` | Base URL for mirror |
 | `ebook_sidecar_flaresolverr_url` | `` (empty) | FlareSolverr proxy URL (optional) |
+| `ebook_annas_archive_mirrors` | `` (empty) | Extra mirrors, comma-separated (optional) |
 
-#### Section 2: Indexer Search
+#### Sections 2-5: Backup Direct Sources
+Searched in this order after Anna's Archive, one at a time.
+
+| Key | Default mirror | Description |
+|-----|----------------|-------------|
+| `ebook_welib_enabled` / `ebook_welib_mirrors` | `https://welib.org` | Welib (priority 10) |
+| `ebook_zlib_enabled` / `ebook_zlib_mirrors` | `https://z-lib.fm,https://z-library.gs` | Z-Library (priority 20, needs FlareSolverr) |
+| `ebook_libgen_enabled` / `ebook_libgen_mirrors` | `http://libgen.is,http://libgen.gs` | LibGen (priority 30) |
+| `ebook_oceanofpdf_enabled` / `ebook_oceanofpdf_mirrors` | `https://oceanofpdf.com` | OceanofPDF (priority 40) |
+
+*A source's mirror field may be left empty: the listed default is used (`src/lib/services/ebook-sources/config.ts`).*
+
+#### Section 6: Indexer Search
 | Key | Default | Description |
 |-----|---------|-------------|
-| `ebook_indexer_search_enabled` | `false` | Enable Indexer Search via Prowlarr |
+| `ebook_indexer_search_enabled` | `false` | Enable Indexer Search via Prowlarr (last resort) |
 
 *Note: Ebook categories are configured per-indexer in Settings → Indexers → Edit Indexer → EBook tab*
 
-#### Section 3: General Settings
+#### General Settings
 | Key | Default | Options | Description |
 |-----|---------|---------|-------------|
 | `ebook_sidecar_preferred_format` | `epub` | `epub, pdf, mobi, azw3, any` | Preferred format |
-| `ebook_auto_grab_enabled` | `true` | `true, false` | Auto-create ebook requests after audiobook downloads |
+| `ebook_auto_grab_enabled` | `true` | `true, false` | Create the ebook request as soon as the audiobook is requested |
 | `ebook_kindle_fix_enabled` | `false` | `true, false` | Apply Kindle compatibility fixes to EPUB files |
 
 *Notes:*
@@ -85,7 +109,7 @@ A scheduled `find_missing_ebooks` job (daily midnight, enabled by default) backs
 - `findEbookOnDisk(Audiobook.filePath, audiobookId)` (`src/lib/utils/ebook-on-disk.ts`): name of an `EBOOK_EXTENSIONS` file (any case) at the top level of the book folder, or null. No recursion; dotfiles (`._x.epub`) ignored; no path, a missing/unreadable folder or a non-folder path → null (fetch as before), one debug line. Read-only
 - A `.pdf` alone does not count (audiobooks often ship a PDF booklet); any other ebook format does, with or without a PDF beside it
 - Shared folder: on a hit, one query reads the other `Audiobook` rows' `filePath`; if any stores the same folder (canonical path or same filesystem entry, as `library-delete-guard.ts` rule c; rows whose folder is gone skipped) → null, since the file may be that book's (e.g. an `{author}` template). A failed lookup → null
-- Used by the automatic paths only: auto-grab after an audiobook import (`createEbookRequestIfEnabled`, checks the organize `targetPath`) and `find_missing_ebooks` (before it would create or retry). A hit: no ebook request created, a `failed`/`warn` one not retried, nothing fetched, this run and every later one (`skippedOnDisk` counter). The user's file is never touched
+- Used by the automatic paths only: request-time auto-grab (`createEbookRequestAutomatically`, uses `Audiobook.filePath`), auto-grab after an audiobook import (`createEbookRequestIfEnabled`, checks the organize `targetPath`) and `find_missing_ebooks` (before it would create or retry). A hit: no ebook request created, a `failed`/`warn` one not retried, nothing fetched, this run and every later one (`skippedOnDisk` counter). The user's file is never touched
 - Not checked: manual Fetch Ebook / Interactive Search / Manual Import (an admin can still fetch, e.g. another format), and re-searches of an existing in-flight ebook request (`retry_missing_torrents`, `monitor_rss_feeds`)
 
 ### Kindle EPUB Fix

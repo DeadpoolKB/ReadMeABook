@@ -92,6 +92,9 @@ describe('Request action routes', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     configServiceMock.getAudibleRegion.mockResolvedValue('us');
+    // Ebook source settings are read through the config service; keep it in sync with the
+    // per-test `configState` map the prisma configuration mock uses
+    configServiceMock.get.mockImplementation(async (key: string) => configState.values.get(key) ?? null);
     configState.values.clear();
     // The fetch-ebook gate reads its keys through the config service (ebookSourcesEnabled)
     configServiceMock.get.mockImplementation(async (key: string) => configState.values.get(key) ?? null);

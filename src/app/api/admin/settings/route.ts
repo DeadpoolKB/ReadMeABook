@@ -161,9 +161,20 @@ export async function GET(request: NextRequest) {
           // Migration: if old key is true and new key doesn't exist, use old value
           (configMap.get('ebook_annas_archive_enabled') === undefined && configMap.get('ebook_sidecar_enabled') === 'true'),
         indexerSearchEnabled: configMap.get('ebook_indexer_search_enabled') === 'true',
+        // Backup direct-download sources
+        libgenEnabled: configMap.get('ebook_libgen_enabled') === 'true',
+        zlibEnabled: configMap.get('ebook_zlib_enabled') === 'true',
+        oceanofpdfEnabled: configMap.get('ebook_oceanofpdf_enabled') === 'true',
+        welibEnabled: configMap.get('ebook_welib_enabled') === 'true',
         // Anna's Archive specific settings
         baseUrl: configMap.get('ebook_sidecar_base_url') || 'https://annas-archive.gl',
         flaresolverrUrl: configMap.get('ebook_sidecar_flaresolverr_url') || '',
+        annasArchiveMirrors: configMap.get('ebook_annas_archive_mirrors') || '',
+        // Per-source mirrors (empty means the built-in default mirror)
+        libgenMirrors: configMap.get('ebook_libgen_mirrors') || '',
+        zlibMirrors: configMap.get('ebook_zlib_mirrors') || '',
+        oceanofpdfMirrors: configMap.get('ebook_oceanofpdf_mirrors') || '',
+        welibMirrors: configMap.get('ebook_welib_mirrors') || '',
         // General settings
         preferredFormat: configMap.get('ebook_sidecar_preferred_format') || 'epub',
         // Auto-grab: default true to preserve existing behavior

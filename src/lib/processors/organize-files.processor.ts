@@ -36,6 +36,7 @@ import { preferredEbookFile } from '../utils/import-inventory';
 import { findEbookOnDisk } from '../utils/ebook-on-disk';
 import { recordEbookPlacement } from '../utils/ebook-placement';
 import { relinkParentlessEbookRequest } from '../services/request-delete-children';
+import { getEbookSourceSettings } from '../services/ebook-sources/config';
 
 /**
  * Process organize files job
@@ -1013,9 +1014,8 @@ async function processEbookOrganization(
  * (targetPath) already holds an ebook file (#313), or when the book already has an
  * active ebook request (a parentless one is first linked to this request, #526).
  *
- * Supports two ebook sources:
- * - Anna's Archive (ebook_annas_archive_enabled) - Currently implemented
- * - Indexer Search (ebook_indexer_search_enabled) - Future feature, gracefully skipped
+ * Supports every configured source: Anna's Archive, the backup direct sources (Welib,
+ * Z-Library, LibGen, OceanofPDF) and indexer search.
  */
 async function createEbookRequestIfEnabled(
   parentRequestId: string,
@@ -1030,26 +1030,17 @@ async function createEbookRequestIfEnabled(
     await relinkParentlessEbookRequest(parentRequestId, audiobook.id);
 
     const configService = getConfigService();
+    const settings = await getEbookSourceSettings(configService);
 
     // Check if auto-grab is enabled (default: true for backward compatibility)
-    const autoGrabEnabled = await configService.get('ebook_auto_grab_enabled');
-    if (autoGrabEnabled === 'false') {
+    if (!settings.autoGrabEnabled) {
       logger.info('Ebook auto-grab disabled, skipping automatic ebook request creation');
       return;
     }
 
-    // Check which ebook sources are enabled
-    const annasArchiveEnabled = await configService.get('ebook_annas_archive_enabled');
-    const indexerSearchEnabled = await configService.get('ebook_indexer_search_enabled');
-
-    // Legacy migration: check old key if new keys don't exist
-    const legacyEnabled = await configService.get('ebook_sidecar_enabled');
-    const isAnnasArchiveEnabled = annasArchiveEnabled === 'true' ||
-      (annasArchiveEnabled === null && legacyEnabled === 'true');
-    const isIndexerSearchEnabled = indexerSearchEnabled === 'true';
-
-    // If no sources are enabled, skip ebook creation
-    if (!isAnnasArchiveEnabled && !isIndexerSearchEnabled) {
+    // If no sources are enabled, skip ebook creation. Any direct source counts, not only
+    // Anna's Archive and indexer search.
+    if (!settings.anySourceEnabled) {
       logger.info('Ebook downloads disabled (no sources enabled), skipping ebook request creation');
       return;
     }

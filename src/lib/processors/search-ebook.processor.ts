@@ -2,9 +2,15 @@
  * Component: Search Ebook Job Processor
  * Documentation: documentation/integrations/ebook-sidecar.md
  *
- * Searches for ebook downloads using multiple sources:
+ * Searches for ebook downloads in a fixed priority order and stops at the first
+ * source that produces a plausible match:
  * 1. Anna's Archive (if enabled) - direct HTTP downloads
- * 2. Indexer Search (if enabled) - via Prowlarr with ebook categories
+ * 2. Welib, then Z-Library, then LibGen, then OceanofPDF (if enabled) - backups
+ * 3. Indexer Search (if enabled) - via Prowlarr with ebook categories, last resort
+ *
+ * The backups are searched one at a time rather than in parallel: they are fallbacks
+ * for each other, and searching them together made the winner depend on which site
+ * happened to answer first.
  */
 
 import { SearchEbookPayload, EbookSearchResult, getJobQueueService } from '../services/job-queue.service';
@@ -41,9 +47,20 @@ async function keptResult(requestId: string, outcome: string, logger: RMABLogger
   return { success: true, message, requestId };
 }
 
+// Import new source registry and sources
+import { ebookSourceRegistry } from '../services/ebook-sources/registry';
+import { LibGenSource } from '../services/ebook-sources/libgen';
+import { ZLibrarySource } from '../services/ebook-sources/zlib';
+import { OceanofPDFSource } from '../services/ebook-sources/oceanofpdf';
+import { WelibSource } from '../services/ebook-sources/welib';
+import { getEbookSourceSettings, type EbookSourceSettings } from '../services/ebook-sources/config';
+import { pickBestSourceResult, type WantedEbook } from '../services/ebook-sources/match';
+import type { EbookSearchResult as SourceSearchResult } from '../services/ebook-sources/base';
+
 /**
  * Process search ebook job
- * Searches Anna's Archive first (if enabled), then falls back to indexer search (if enabled)
+ * Searches Anna's Archive first (if enabled), then the backup direct sources in priority
+ * order, then indexer search as a last resort
  */
 export async function processSearchEbook(payload: SearchEbookPayload): Promise<any> {
   const { requestId, audiobook, preferredFormat: payloadFormat, jobId } = payload;
@@ -71,83 +88,119 @@ export async function processSearchEbook(payload: SearchEbookPayload): Promise<a
       logger.info(`Using custom search terms: "${effectiveSearchTitle}" (original: "${audiobook.title}")`);
     }
 
-    // Get ebook configuration
+    // Get ebook configuration in one place so every entry point agrees on which
+    // sources are on and which mirrors to use
     const configService = getConfigService();
-    const preferredFormat = payloadFormat || await configService.get('ebook_sidecar_preferred_format') || 'epub';
-    const annasArchiveEnabled = await configService.get('ebook_annas_archive_enabled') === 'true';
-    const indexerSearchEnabled = await configService.get('ebook_indexer_search_enabled') === 'true';
+    const settings = await getEbookSourceSettings(configService);
+    const preferredFormat = payloadFormat || settings.preferredFormat;
 
-    logger.info(`Sources: Anna's Archive=${annasArchiveEnabled}, Indexer Search=${indexerSearchEnabled}`);
+    // Get language code
+    const region = await configService.getAudibleRegion() as AudibleRegion;
+    const langConfig = getLanguageForRegion(region);
+    const languageCode = langConfig.annasArchiveLang;
+
+    logger.info(`Sources (in priority order): ${settings.enabledSourceNames.length > 0 ? settings.enabledSourceNames.join(' → ') : 'none'}`);
     logger.info(`Preferred format: ${preferredFormat}`);
 
-    // Track whether we found a result
-    let annasArchiveResult: EbookSearchResult | null = null;
-    let indexerResult: RankedEbookTorrent | null = null;
-    const indexerSearchStats = newSearchStats(); // failed searches are reported, not taken for "nothing found" (#522)
+    // Initialize and register sources
+    initializeSources(settings);
 
-    // ========== STEP 1: Try Anna's Archive (if enabled) ==========
-    if (annasArchiveEnabled) {
+    const wanted: WantedEbook = {
+      title: searchAudiobook.title,
+      author: searchAudiobook.author,
+      format: preferredFormat,
+    };
+
+    // ========== STEP 1: Anna's Archive (highest priority) ==========
+    if (settings.annasArchiveEnabled) {
       logger.info(`Searching Anna's Archive...`);
-      annasArchiveResult = await searchAnnasArchive(searchAudiobook, preferredFormat, logger);
+      const annasArchiveResult = await searchAnnasArchive(
+        searchAudiobook,
+        preferredFormat,
+        logger,
+        languageCode,
+        settings.flaresolverrUrl,
+        settings.annasArchiveBaseUrl
+      );
 
       if (annasArchiveResult) {
         logger.info(`Found ebook via Anna's Archive (score: ${annasArchiveResult.score})`);
-      } else {
-        logger.info(`No results from Anna's Archive`);
+        return await handleAnnasArchiveDownload(requestId, audiobook, annasArchiveResult, preferredFormat, logger);
       }
+
+      logger.info(`No results from Anna's Archive, trying backup sources`);
     }
 
-    // ========== STEP 2: Try Indexer Search (if enabled and no Anna's Archive result) ==========
-    if (!annasArchiveResult && indexerSearchEnabled) {
+    // ========== STEP 2: Backup direct sources, one at a time in priority order ==========
+    // Welib → Z-Library → LibGen → OceanofPDF. A source is only tried when every
+    // higher-priority source had no plausible match, and the chosen row is the best
+    // match for this book rather than whatever the site listed first.
+    if (settings.anyDirectSourceEnabled) {
+      logger.info(`Searching backup sources in priority order...`);
+      const picked = await ebookSourceRegistry.searchInPriorityOrder<SourceSearchResult>(
+        {
+          title: searchAudiobook.title,
+          author: searchAudiobook.author,
+          asin: searchAudiobook.asin,
+          format: preferredFormat,
+          language: languageCode,
+        },
+        (_source, results) => {
+          const { picked: best, scored } = pickBestSourceResult(results, wanted);
+          if (!best) {
+            logger.info(`Best candidate scored ${scored[0]?.score ?? 0}, below the match threshold`);
+          } else {
+            logger.info(`Best candidate scored ${scored[0]?.score ?? 0}: "${best.title}"`);
+          }
+          return best;
+        },
+        logger
+      );
+
+      if (picked) {
+        return await handleDirectSourceDownload(requestId, audiobook, picked.picked, preferredFormat, logger);
+      }
+
+      logger.info(`No backup source returned a usable result`);
+    }
+
+    // ========== STEP 3: Indexer Search (last resort) ==========
+    const indexerSearchStats = newSearchStats();
+    if (settings.indexerSearchEnabled) {
       logger.info(`Searching indexers...`);
-      indexerResult = await searchIndexers(requestId, searchAudiobook, preferredFormat, logger, indexerSearchStats);
+      const indexerResult = await searchIndexers(requestId, searchAudiobook, preferredFormat, logger, indexerSearchStats);
 
       if (indexerResult) {
         logger.info(`Found ebook via indexer search (score: ${indexerResult.finalScore.toFixed(1)})`);
-      } else {
-        logger.info(`No results from indexer search`);
-      }
-    }
-
-    // ========== STEP 3: Handle Results ==========
-    if (!annasArchiveResult && !indexerResult) {
-      // No results found from any source
-      const enabledSources = [];
-      if (annasArchiveEnabled) enabledSources.push("Anna's Archive");
-      if (indexerSearchEnabled) enabledSources.push("Indexer Search");
-
-      const message = enabledSources.length > 0
-        ? noResultsMessage(`No ebook found on ${enabledSources.join(' or ')}`, indexerSearchStats,
-          annasArchiveEnabled ? "No ebook found on Anna's Archive. " : '')
-        : 'No ebook sources enabled. Enable Anna\'s Archive or Indexer Search in settings.';
-
-      logger.warn(`No ebook found for request ${requestId}, marking as awaiting_search`);
-
-      // Unless a cancel, delete or another search's download landed during this search
-      if (!(await updateRequestUnlessStopped(
-        requestId, { status: 'awaiting_search', errorMessage: message, lastSearchAt: new Date() }, KEEP_PICK
-      ))) {
-        return keptResult(requestId, 'not re-queued', logger);
+        return await handleIndexerDownload(requestId, audiobook, indexerResult, preferredFormat, logger);
       }
 
-      return {
-        success: false,
-        message: 'No ebook found, queued for re-search',
-        requestId,
-      };
+      logger.info(`No results from indexer search`);
     }
 
-    // ========== STEP 4: Route to Appropriate Download ==========
-    if (annasArchiveResult) {
-      // Anna's Archive result → Direct download
-      return await handleAnnasArchiveDownload(requestId, audiobook, annasArchiveResult, preferredFormat, logger);
-    } else if (indexerResult) {
-      // Indexer result → Torrent/NZB download (reuse audiobook processor)
-      return await handleIndexerDownload(requestId, audiobook, indexerResult, preferredFormat, logger);
+    // ========== STEP 4: Nothing found ==========
+    const message = settings.enabledSourceNames.length > 0
+      ? noResultsMessage(
+          `No ebook found on ${joinSourceNames(settings.enabledSourceNames)}`,
+          indexerSearchStats,
+          settings.annasArchiveEnabled ? "No ebook found on Anna's Archive. " : ''
+        )
+      : 'No ebook sources enabled. Enable ebook sources in settings.';
+
+    logger.warn(`No ebook found for request ${requestId}, marking as awaiting_search`);
+
+    // Unless a cancel, delete or another search's download landed during this search
+    if (!(await updateRequestUnlessStopped(
+      requestId, { status: 'awaiting_search', errorMessage: message, lastSearchAt: new Date() }, KEEP_PICK
+    ))) {
+      return keptResult(requestId, 'not re-queued', logger);
     }
 
-    // This should never be reached
-    throw new Error('Unexpected state: no result to process');
+    return {
+      success: false,
+      message: 'No ebook found, queued for re-search',
+      requestId,
+    };
 
   } catch (error) {
     logger.error(`Error: ${error instanceof Error ? error.message : 'Unknown error'}`);
@@ -164,21 +217,64 @@ export async function processSearchEbook(payload: SearchEbookPayload): Promise<a
 }
 
 /**
+ * Initialize and register ebook sources
+ */
+function initializeSources(settings: EbookSourceSettings): void {
+  // Clear existing sources
+  const allSources = ebookSourceRegistry.getAllSources();
+  allSources.forEach(source => ebookSourceRegistry.unregister(source.id));
+
+  // Sources are registered whenever they are enabled. Their mirror list falls back to a
+  // working default (see ebook-sources/config.ts), so enabling a source without typing a
+  // mirror still searches instead of silently registering nothing.
+  if (settings.welibEnabled) {
+    const welib = new WelibSource(settings.welibMirrors, settings.flaresolverrUrl);
+    welib.enabled = true;
+    ebookSourceRegistry.register(welib);
+  }
+
+  if (settings.zlibEnabled) {
+    const zlib = new ZLibrarySource(settings.zlibMirrors, settings.flaresolverrUrl);
+    zlib.enabled = true;
+    ebookSourceRegistry.register(zlib);
+  }
+
+  if (settings.libgenEnabled) {
+    const libgen = new LibGenSource(settings.libgenMirrors);
+    libgen.enabled = true;
+    ebookSourceRegistry.register(libgen);
+  }
+
+  if (settings.oceanofpdfEnabled) {
+    const oceanofpdf = new OceanofPDFSource(settings.oceanofpdfMirrors);
+    oceanofpdf.enabled = true;
+    ebookSourceRegistry.register(oceanofpdf);
+  }
+}
+
+/**
+ * "A", "A or B", "A, B or C"
+ */
+function joinSourceNames(names: string[]): string {
+  if (names.length <= 1) return names.join('');
+  return `${names.slice(0, -1).join(', ')} or ${names[names.length - 1]}`;
+}
+
+/**
  * Search Anna's Archive for ebook
  */
 async function searchAnnasArchive(
   audiobook: { title: string; author: string; asin?: string },
   preferredFormat: string,
-  logger: RMABLogger
+  logger: RMABLogger,
+  languageCode: string = 'en',
+  flaresolverrUrl?: string,
+  baseUrlOverride?: string
 ): Promise<EbookSearchResult | null> {
   const configService = getConfigService();
-  const baseUrl = await configService.get('ebook_sidecar_base_url') || 'https://annas-archive.gl';
-  const flaresolverrUrl = await configService.get('ebook_sidecar_flaresolverr_url') || undefined;
-
-  // Get language code from Audible region config
-  const region = await configService.getAudibleRegion() as AudibleRegion;
-  const langConfig = getLanguageForRegion(region);
-  const languageCode = langConfig.annasArchiveLang;
+  const baseUrl = baseUrlOverride
+    || await configService.get('ebook_sidecar_base_url')
+    || 'https://annas-archive.gl';
 
   if (flaresolverrUrl) {
     logger.info(`Using FlareSolverr at ${flaresolverrUrl}`);
@@ -565,6 +661,60 @@ async function handleIndexerDownload(
       finalScore: result.finalScore,
       seeders: result.seeders || 0,
       size: result.size,
+    },
+  };
+}
+
+/**
+ * Handle direct download from additional sources (LibGen, Z-Library, etc.)
+ */
+async function handleDirectSourceDownload(
+  requestId: string,
+  audiobook: { title: string; author: string },
+  result: SourceSearchResult,
+  preferredFormat: string,
+  logger: RMABLogger
+): Promise<any> {
+  logger.info(`==================== EBOOK SEARCH RESULT ====================`);
+  logger.info(`Source: ${result.sourceName}`);
+  logger.info(`Title: "${audiobook.title}"`);
+  logger.info(`Author: "${audiobook.author}"`);
+  logger.info(`Format: ${result.format}`);
+  logger.info(`Download URL: ${result.downloadUrl.substring(0, 100)}...`);
+  logger.info(`==============================================================`);
+
+  // Create download history record
+  const downloadHistory = await prisma.downloadHistory.create({
+    data: {
+      requestId,
+      indexerName: result.sourceName,
+      torrentName: `${audiobook.title} - ${audiobook.author}.${result.format}`,
+      torrentSizeBytes: result.size || null,
+      qualityScore: 80, // Default score for direct sources
+      selected: true,
+      downloadClient: 'direct',
+      downloadStatus: 'queued',
+    },
+  });
+
+  // Trigger direct download job
+  const jobQueue = getJobQueueService();
+  await jobQueue.addStartDirectDownloadJob(
+    requestId,
+    downloadHistory.id,
+    result.downloadUrl,
+    buildEbookDownloadName(audiobook.title, audiobook.author, result.format),
+    result.size
+  );
+
+  return {
+    success: true,
+    message: `Found ebook via ${result.sourceName}, starting download`,
+    requestId,
+    source: result.sourceId,
+    searchResult: {
+      format: result.format,
+      score: 80,
     },
   };
 }
