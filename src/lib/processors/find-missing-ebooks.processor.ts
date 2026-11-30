@@ -21,6 +21,7 @@ import { findEbookOnDisk } from '../utils/ebook-on-disk';
 import { getJobQueueService } from '../services/job-queue.service';
 import { getConfigService } from '../services/config.service';
 import { ebookSourcesEnabled } from '../services/ebook-sources';
+import { getEbookSourceSettings } from '../services/ebook-sources/config';
 
 export interface FindMissingEbooksPayload {
   jobId?: string;
@@ -89,17 +90,16 @@ export async function processFindMissingEbooks(payload: FindMissingEbooksPayload
 
   try {
     const configService = getConfigService();
+    const settings = await getEbookSourceSettings(configService);
 
     // Gate #1 — auto-grab feature toggle
     // Default ON when key is absent/null (matches organize-files.processor.ts).
-    const autoGrab = await configService.get('ebook_auto_grab_enabled');
-    if (autoGrab === 'false') {
+    if (!settings.autoGrabEnabled) {
       return zeroResult('Auto-grab disabled, skipping', 'skipped-auto-grab-off');
     }
 
-    // Gate #2 — at least one ebook source enabled
-    // Includes legacy back-compat shim: ebook_sidecar_enabled === 'true' counts
-    // as Anna's Archive ON if the new key is absent (mirrors manual fetch route).
+    // Gate #2 — at least one ebook source enabled (Anna's Archive, any backup source,
+    // indexer search; the legacy `ebook_sidecar_enabled` shim counts as Anna's Archive)
     if (!(await ebookSourcesEnabled())) {
       return zeroResult('No ebook sources enabled, skipping', 'skipped-no-source');
     }

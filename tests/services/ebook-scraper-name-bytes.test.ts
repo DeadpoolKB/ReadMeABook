@@ -16,6 +16,11 @@ vi.mock('axios', () => ({ default: axiosMock, ...axiosMock, AxiosError: class ex
 vi.mock('fs/promises', () => ({ default: fsMock, ...fsMock }));
 vi.mock('fs', () => fsCoreMock);
 
+// The scraper reads the optional Anna's Archive mirror list from configuration.
+// Keep these tests offline instead of reaching for a database.
+const configMock = vi.hoisted(() => ({ get: vi.fn() }));
+vi.mock('@/lib/services/config.service', () => ({ getConfigService: () => configMock }));
+
 const MAX = 255;
 const bytes = (value: string) => Buffer.byteLength(value, 'utf8');
 

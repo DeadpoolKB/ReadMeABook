@@ -46,6 +46,11 @@ vi.mock('fs/promises', () => ({
 }));
 vi.mock('fs', () => fsCoreMock);
 
+// The scraper reads the optional Anna's Archive mirror list from configuration.
+// Keep these tests offline instead of reaching for a database.
+const configMock = vi.hoisted(() => ({ get: vi.fn() }));
+vi.mock('@/lib/services/config.service', () => ({ getConfigService: () => configMock }));
+
 describe('E-book sidecar', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -431,17 +436,23 @@ describe('E-book sidecar', () => {
     vi.useRealTimers();
   });
 
-  it('filters ASIN search results and warns on challenge pages', async () => {
+  it('filters ASIN search results using new selector patterns', async () => {
     vi.useFakeTimers();
 
     const searchHtml = `
+      <div class="js-aarecord-list-outer">
+        <div>
+          <div>
+            <a href="/md5/abc333">Valid Shelfmark Result</a>
+          </div>
+        </div>
+      </div>
       <div class="js-recent-downloads-container">
         <a href="/md5/abc111">Recent</a>
       </div>
       <div class="js-partial-matches-show">
         <a href="/md5/abc222">Partial</a>
       </div>
-      <a href="/md5/abc333">Valid</a>
     `;
     const md5Html = '<html>challenge-running</html>';
 
@@ -493,7 +504,7 @@ describe('E-book sidecar', () => {
 
     axiosMock.get.mockImplementation(async (url: string) => {
       if (url.includes('/search?')) {
-        return { data: '<a href="/md5/abc123">Result</a>' };
+        return { data: '<div class="js-aarecord-list-outer"><div><div><a href="/md5/abc123">Result</a></div></div></div>' };
       }
       if (url.includes('/md5/abc123')) {
         return { data: '<li><a href="/slow_download/abc123/0/1">Slow</a> (no waitlist)</li>' };
@@ -583,13 +594,19 @@ describe('E-book sidecar', () => {
     vi.useFakeTimers();
 
     const searchHtml = `
+      <div class="js-aarecord-list-outer">
+        <div>
+          <div>
+            <a href="/md5/cached">Valid Shelfmark Result</a>
+          </div>
+        </div>
+      </div>
       <div class="js-recent-downloads-container">
         <a href="/md5/recent">Recent</a>
       </div>
       <div class="js-partial-matches-show">
         <a href="/md5/partial">Partial</a>
       </div>
-      <a href="/md5/cached">Valid</a>
     `;
 
     axiosMock.get.mockImplementation(async (url: string) => {
@@ -628,7 +645,7 @@ describe('E-book sidecar', () => {
 
     axiosMock.get.mockImplementation(async (url: string, config?: any) => {
       if (url.includes('/search?')) {
-        return { data: '<a href="/md5/deadbeef">Result</a>' };
+        return { data: '<div class="js-aarecord-list-outer"><div><div><a href="/md5/deadbeef">Result</a></div></div></div>' };
       }
       if (url.includes('/md5/deadbeef')) {
         return { data: '<li><a href="/slow_download/deadbeef/0/1">Slow</a> (no waitlist)</li>' };

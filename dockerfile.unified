@@ -125,6 +125,7 @@ ENV BUILD_DATE=${BUILD_DATE}
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV NODE_ENV=production
 ENV TURBOPACK=0
+ENV TURBOPACK_STATIC_ANALYSIS=0
 RUN npm run build
 
 # ============================================================================

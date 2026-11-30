@@ -11,6 +11,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth, AuthenticatedRequest } from '@/lib/middleware/auth';
 import { prisma } from '@/lib/db';
 import { getJobQueueService } from '@/lib/services/job-queue.service';
+import { ebookSourcesEnabled } from '@/lib/services/ebook-sources';
 import { findPlexMatch } from '@/lib/utils/audiobook-matcher';
 import { getAudibleService } from '@/lib/integrations/audible.service';
 import { RMABLogger } from '@/lib/utils/logger';
@@ -57,18 +58,8 @@ export async function POST(
         );
       }
 
-      // Check which ebook sources are enabled
-      const [annasArchiveConfig, indexerSearchConfig, legacyConfig] = await Promise.all([
-        prisma.configuration.findUnique({ where: { key: 'ebook_annas_archive_enabled' } }),
-        prisma.configuration.findUnique({ where: { key: 'ebook_indexer_search_enabled' } }),
-        prisma.configuration.findUnique({ where: { key: 'ebook_sidecar_enabled' } }),
-      ]);
-
-      const isAnnasArchiveEnabled = annasArchiveConfig?.value === 'true' ||
-        (annasArchiveConfig === null && legacyConfig?.value === 'true');
-      const isIndexerSearchEnabled = indexerSearchConfig?.value === 'true';
-
-      if (!isAnnasArchiveEnabled && !isIndexerSearchEnabled) {
+      // One rule with the Library's viewer.canFetchEbook and the ebook status route
+      if (!(await ebookSourcesEnabled())) {
         return NextResponse.json(
           { error: 'E-book feature is not enabled (no sources configured)' },
           { status: 400 }

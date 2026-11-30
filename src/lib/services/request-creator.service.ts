@@ -20,6 +20,7 @@ import { isLibraryCoverSource, sanitizeCoverArtUrl } from '@/lib/utils/cover-art
 import { createRequestReplacing, RE_REQUESTABLE_STATUSES, RequestAlreadyReplacedError } from '@/lib/services/request-rerequest';
 import { decideAutoReRequest, removedFromLibrarySkip, type AutoReRequestGo } from '@/lib/services/auto-rerequest';
 import { coverForRequestedBook, detailsForNewBook, lookedUpTitleAuthorUpdates, lookUpBookDetails, type BookDetailsSource } from '@/lib/services/request-book-details';
+import { createEbookRequestAutomatically } from '@/lib/services/ebook-auto-request.service';
 
 const logger = RMABLogger.create('RequestCreator');
 
@@ -360,6 +361,22 @@ export async function createRequestForUser(
       author: audiobookRecord.author,
       asin: audiobookRecord.audibleAsin || undefined,
     });
+  }
+
+  // Grab the ebook at request time so it downloads alongside the audiobook. Only for an
+  // approved, auto-searching audiobook: an ebook request must not jump the approval queue.
+  if (initialStatus === 'pending') {
+    await createEbookRequestAutomatically(
+      {
+        audiobookId: audiobookRecord.id,
+        userId,
+        parentRequestId: newRequest.id,
+        title: audiobookRecord.title,
+        author: audiobookRecord.author,
+        asin: audiobookRecord.audibleAsin,
+      },
+      logger
+    );
   }
 
   return { success: true, request: newRequest };

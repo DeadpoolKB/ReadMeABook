@@ -22,6 +22,7 @@ import { readJsonBody } from '@/lib/utils/request-body';
 import { resolveAutoApprove } from '@/lib/utils/permissions';
 import { isExplicitMarkOn } from '@/lib/services/audiobookshelf/explicit-flag';
 import { coverForRequestedBook, detailsForNewBook, lookUpBookDetails, type BookDetailsSource } from '@/lib/services/request-book-details';
+import { createEbookRequestAutomatically } from '@/lib/services/ebook-auto-request.service';
 
 const logger = RMABLogger.create('API.RequestWithTorrent');
 
@@ -322,6 +323,19 @@ export async function POST(request: NextRequest) {
             author: audiobookRecord.author,
           },
           torrent
+        );
+
+        // Grab the ebook alongside the audiobook (auto-grab setting and sources decide)
+        await createEbookRequestAutomatically(
+          {
+            audiobookId: audiobookRecord.id,
+            userId: req.user.id,
+            parentRequestId: newRequest.id,
+            title: audiobookRecord.title,
+            author: audiobookRecord.author,
+            asin: audiobookRecord.audibleAsin,
+          },
+          logger
         );
 
         // Send approved notification
